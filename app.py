@@ -8,6 +8,7 @@ That is the point: you will add both, lesson by lesson, in Units 2 and 3.
 import os
 import sqlite3
 import jwt
+from jwt import InvalidTokenError, ExpiredSignatureError
 from datetime import datetime, timedelta
 
 from dotenv import load_dotenv
@@ -71,9 +72,34 @@ def get_recipe(recipe_id):
 
 @app.post("/recipes")
 def create_recipe():
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer "):
+        return jsonify({"error": "missing or invalid Authorization header"}), 401
+
+    token = auth_header[len("Bearer "):].strip()
+
+    try:
+        payload = jwt.decode(
+            token,
+            app.config["JWT_SECRET"],  # same secret as /login
+            algorithms=["HS256"],
+        )
+    except ExpiredSignatureError:
+        return jsonify({"error": "token has expired"}), 401
+    except InvalidTokenError:
+        return jsonify({"error": "invalid token"}), 401
+
+    # ...rest of your create logic goes here...
+
+    # ✅ Extract the authenticated identity from the token
+    user_id = payload.get("sub")
+
+    # (we’re not using user_id in the INSERT yet, just holding it for later lessons)
+
     data = request.get_json(silent=True)
     if not data or not data.get("title") or not data.get("ingredients"):
         return jsonify({"error": "title and ingredients are required"}), 400
+
     db = get_db()
     try:
         cur = db.execute(
@@ -89,11 +115,11 @@ def create_recipe():
         db.commit()
     except sqlite3.IntegrityError:
         return jsonify({"error": "a recipe with that title already exists"}), 409
+
     row = db.execute(
         "SELECT * FROM recipes WHERE id = ?", (cur.lastrowid,)
     ).fetchone()
     return jsonify(recipe_to_dict(row)), 201
-
 
 @app.patch("/recipes/<int:recipe_id>")
 def update_recipe(recipe_id):
@@ -129,13 +155,29 @@ def update_recipe(recipe_id):
 
 @app.delete("/recipes/<int:recipe_id>")
 def delete_recipe(recipe_id):
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer "):
+        return jsonify({"error": "missing or invalid Authorization header"}), 401
+
+    token = auth_header[len("Bearer "):].strip()
+
+    try:
+        payload = jwt.decode(
+            token,
+            app.config["JWT_SECRET"],  # same secret as /login
+            algorithms=["HS256"],
+        )
+    except InvalidTokenError:
+        return jsonify({"error": "invalid token"}), 401
+
+    user_id = payload.get("sub")  # we’re not using it for ownership yet
+
     db = get_db()
     cur = db.execute("DELETE FROM recipes WHERE id = ?", (recipe_id,))
     db.commit()
     if cur.rowcount == 0:
         return jsonify({"error": "recipe not found"}), 404
     return "", 204
-
 
 @app.post("/register")
 def register():
