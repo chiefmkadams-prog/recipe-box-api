@@ -5,16 +5,23 @@ and it trusts everyone. There is no authentication and no authorization yet.
 That is the point: you will add both, lesson by lesson, in Units 2 and 3.
 """
 
+import os
 import sqlite3
+import jwt
+from datetime import datetime, timedelta
 
+from dotenv import load_dotenv
 from flask import Flask, g, jsonify, request
-
 from werkzeug.security import generate_password_hash, check_password_hash
+
+load_dotenv()
 
 DATABASE = "recipes.db"
 
+
 app = Flask(__name__)
 
+app.config["JWT_SECRET"] = os.environ["JWT_SECRET"]
 
 def get_db():
     if "db" not in g:
@@ -129,6 +136,7 @@ def delete_recipe(recipe_id):
         return jsonify({"error": "recipe not found"}), 404
     return "", 204
 
+
 @app.post("/register")
 def register():
     data = request.get_json(silent=True)
@@ -190,13 +198,22 @@ def login():
     if row is None or not check_password_hash(row["password_hash"], data["password"]):
         return jsonify({"error": "invalid username or password"}), 401
 
-    # success: return safe identity only
+    # build token claims
+    payload = {
+        "sub": str(row["id"]),
+        "exp": datetime.utcnow() + timedelta(hours=1),
+    }
+
+    token = jwt.encode(payload, app.config["JWT_SECRET"], algorithm="HS256")
+
+    # success: return safe identity + token
     return (
         jsonify(
             {
                 "id": row["id"],
                 "username": row["username"],
                 "email": row["email"],
+                "token": token,
             }
         ),
         200,
