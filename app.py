@@ -9,6 +9,8 @@ import sqlite3
 
 from flask import Flask, g, jsonify, request
 
+from werkzeug.security import generate_password_hash, check_password_hash
+
 DATABASE = "recipes.db"
 
 app = Flask(__name__)
@@ -127,6 +129,78 @@ def delete_recipe(recipe_id):
         return jsonify({"error": "recipe not found"}), 404
     return "", 204
 
+@app.post("/register")
+def register():
+    data = request.get_json(silent=True)
+    print("RAW JSON DATA:", data)  # 👈 add this
+
+    # basic validation: require username, email, password
+    if (
+        not data
+        or not data.get("username")
+        or not data.get("email")
+        or not data.get("password")
+    ):
+        return jsonify({"error": "username, email, and password are required"}), 400
+    db = get_db()
+    password_hash = generate_password_hash(data["password"])
+
+    try:
+        cur = db.execute(
+            "INSERT INTO users (username, email, password_hash) VALUES (?, ?, ?)",
+            (data["username"], data["email"], password_hash),
+        )
+        db.commit()
+    except sqlite3.IntegrityError:
+        # username or email already taken
+        return jsonify({"error": "username or email already exists"}), 409
+
+    # fetch the new user to return safe info (no password)
+    row = db.execute(
+        "SELECT id, username, email FROM users WHERE id = ?", (cur.lastrowid,)
+    ).fetchone()
+
+    return (
+        jsonify(
+            {
+                "id": row["id"],
+                "username": row["username"],
+                "email": row["email"],
+            }
+        ),
+        201,
+    )
+@app.post("/login")
+def login():
+    data = request.get_json(silent=True)
+
+    # basic validation: require username and password
+    if not data or not data.get("username") or not data.get("password"):
+        return jsonify({"error": "username and password are required"}), 400
+
+    db = get_db()
+
+    # look up the user by username
+    row = db.execute(
+        "SELECT id, username, email, password_hash FROM users WHERE username = ?",
+        (data["username"],),
+    ).fetchone()
+
+    # generic auth failure (don’t reveal if username or password was wrong)
+    if row is None or not check_password_hash(row["password_hash"], data["password"]):
+        return jsonify({"error": "invalid username or password"}), 401
+
+    # success: return safe identity only
+    return (
+        jsonify(
+            {
+                "id": row["id"],
+                "username": row["username"],
+                "email": row["email"],
+            }
+        ),
+        200,
+    )
 
 if __name__ == "__main__":
     app.run(debug=True)
