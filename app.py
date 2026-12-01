@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 
 from dotenv import load_dotenv
 from flask import Flask, g, jsonify, request
+from functools import wraps
 from werkzeug.security import generate_password_hash, check_password_hash
 
 load_dotenv()
@@ -23,6 +24,38 @@ DATABASE = "recipes.db"
 app = Flask(__name__)
 
 app.config["JWT_SECRET"] = os.environ["JWT_SECRET"]
+
+def require_auth(view_func):
+    @wraps(view_func)
+    def wrapper(*args, **kwargs):
+        auth_header = request.headers.get("Authorization", "")
+
+        if not auth_header.startswith("Bearer "):
+            return jsonify({
+                "error": "missing or invalid Authorization header"
+            }), 401
+
+        token = auth_header[len("Bearer "):].strip()
+
+        try:
+            payload = jwt.decode(
+                token,
+                app.config["JWT_SECRET"],
+                algorithms=["HS256"],
+                options={"require": ["sub", "exp", "role"]}
+            )
+        except ExpiredSignatureError:
+            return jsonify({"error": "token has expired"}), 401
+        except InvalidTokenError:
+            return jsonify({"error": "invalid token"}), 401
+
+        request.user_id = payload["sub"]
+        request.role = payload["role"]
+
+        return view_func(*args, **kwargs)
+
+    return wrapper
+
 
 def get_db():
     if "db" not in g:
@@ -71,31 +104,8 @@ def get_recipe(recipe_id):
 
 
 @app.post("/recipes")
+@require_auth
 def create_recipe():
-    auth_header = request.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer "):
-        return jsonify({"error": "missing or invalid Authorization header"}), 401
-
-    token = auth_header[len("Bearer "):].strip()
-
-    try:
-        payload = jwt.decode(
-            token,
-            app.config["JWT_SECRET"],  # same secret as /login
-            algorithms=["HS256"],
-        )
-    except ExpiredSignatureError:
-        return jsonify({"error": "token has expired"}), 401
-    except InvalidTokenError:
-        return jsonify({"error": "invalid token"}), 401
-
-    # ...rest of your create logic goes here...
-
-    # ✅ Extract the authenticated identity from the token
-    user_id = payload.get("sub")
-
-    # (we’re not using user_id in the INSERT yet, just holding it for later lessons)
-
     data = request.get_json(silent=True)
     if not data or not data.get("title") or not data.get("ingredients"):
         return jsonify({"error": "title and ingredients are required"}), 400
@@ -103,13 +113,14 @@ def create_recipe():
     db = get_db()
     try:
         cur = db.execute(
-            "INSERT INTO recipes (title, ingredients, instructions, is_public)"
-            " VALUES (?, ?, ?, ?)",
+            "INSERT INTO recipes (title, ingredients, instructions, is_public, owner_id)"
+            " VALUES (?, ?, ?, ?, ?)",
             (
                 data["title"],
                 data["ingredients"],
                 data.get("instructions", ""),
                 1 if data.get("is_public", True) else 0,
+                request.user_id,  # 👈 from decorator, no payload here
             ),
         )
         db.commit()
@@ -154,35 +165,32 @@ def update_recipe(recipe_id):
 
 
 @app.delete("/recipes/<int:recipe_id>")
+@require_auth
 def delete_recipe(recipe_id):
-    auth_header = request.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer "):
-        return jsonify({"error": "missing or invalid Authorization header"}), 401
-
-    token = auth_header[len("Bearer "):].strip()
-
-    try:
-        payload = jwt.decode(
-            token,
-            app.config["JWT_SECRET"],  # same secret as /login
-            algorithms=["HS256"],
-        )
-    except InvalidTokenError:
-        return jsonify({"error": "invalid token"}), 401
-
-    user_id = payload.get("sub")  # we’re not using it for ownership yet
-
     db = get_db()
-    cur = db.execute("DELETE FROM recipes WHERE id = ?", (recipe_id,))
-    db.commit()
-    if cur.rowcount == 0:
+
+    # 1️⃣ Load the recipe first
+    row = db.execute(
+        "SELECT id, owner_id FROM recipes WHERE id = ?", (recipe_id,)
+    ).fetchone()
+    if row is None:
         return jsonify({"error": "recipe not found"}), 404
+
+    # 2️⃣ Ownership OR admin check
+    is_owner = str(row["owner_id"]) == str(request.user_id)
+    is_admin = request.role == "admin"
+
+    if not (is_owner or is_admin):
+        return jsonify({"error": "forbidden: you do not own this recipe"}), 403
+
+    # 3️⃣ Now it's safe to delete
+    db.execute("DELETE FROM recipes WHERE id = ?", (recipe_id,))
+    db.commit()
     return "", 204
 
 @app.post("/register")
 def register():
     data = request.get_json(silent=True)
-    print("RAW JSON DATA:", data)  # 👈 add this
 
     # basic validation: require username, email, password
     if (
@@ -192,6 +200,7 @@ def register():
         or not data.get("password")
     ):
         return jsonify({"error": "username, email, and password are required"}), 400
+
     db = get_db()
     password_hash = generate_password_hash(data["password"])
 
@@ -232,7 +241,7 @@ def login():
 
     # look up the user by username
     row = db.execute(
-        "SELECT id, username, email, password_hash FROM users WHERE username = ?",
+        "SELECT id, username, email, password_hash, role FROM users WHERE username = ?",
         (data["username"],),
     ).fetchone()
 
@@ -243,6 +252,7 @@ def login():
     # build token claims
     payload = {
         "sub": str(row["id"]),
+        "role": row["role"],
         "exp": datetime.utcnow() + timedelta(hours=1),
     }
 
@@ -256,10 +266,14 @@ def login():
                 "username": row["username"],
                 "email": row["email"],
                 "token": token,
+                "role": row["role"],  # optional, but can be nice to see
             }
         ),
         200,
     )
+
+
+  
 
 if __name__ == "__main__":
     app.run(debug=True)
